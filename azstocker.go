@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"iter"
 	"log"
 	"net/http"
 	"slices"
@@ -250,13 +249,15 @@ type sheet struct {
 	// A1 notation range to get dates
 	dateRange string
 
-	// winter schedule has a column deleted from the sheet, but it shows up as empty in the raw data
-	skipDataCol int
+	// scheduleYear is the start year encoded in the selected sheet name, if any
+	scheduleYear int
+	// dateColumns maps each Calendar.Data entry to its 0-based column in the date row
+	dateColumns []int
 }
 
 // create a new Sheet depending on the required program
 func newSheet(srv *sheets.Service, program Program) *sheet {
-	year := time.Now().Year()
+	year := getNow().Year()
 	switch program {
 	case CFProgram:
 		return &sheet{
@@ -265,7 +266,6 @@ func newSheet(srv *sheets.Service, program Program) *sheet {
 			sheetName:     cfpStockingSheetName,
 			scheduleRange: "A11:Z",
 			dateRange:     "B8:9",
-			skipDataCol:   -1,
 		}
 	case WinterProgram:
 		return &sheet{
@@ -275,7 +275,6 @@ func newSheet(srv *sheets.Service, program Program) *sheet {
 			backupSheetName: fmt.Sprintf(winterStockingSheetName, year-1, year),
 			scheduleRange:   "A9:AD",
 			dateRange:       "B4:5",
-			skipDataCol:     5,
 		}
 	case SpringSummerProgram:
 		return &sheet{
@@ -285,7 +284,6 @@ func newSheet(srv *sheets.Service, program Program) *sheet {
 			backupSheetName: fmt.Sprintf(springSummerStockingSheetName, year-1),
 			scheduleRange:   "A9:AD",
 			dateRange:       "B4:5",
-			skipDataCol:     5,
 		}
 	default:
 		return nil
@@ -326,7 +324,26 @@ func (s *sheet) getSheet(firstRequest bool, targetRange string) (*sheets.ValueRa
 		return nil, fmt.Errorf("error getting data from sheet: %w", err)
 	}
 
+	if year := parseYearFromSheetName(sheetName); year > 0 {
+		s.scheduleYear = year
+	}
+
 	return resp, nil
+}
+
+func parseYearFromSheetName(sheetName string) int {
+	fields := strings.FieldsFunc(sheetName, func(r rune) bool {
+		return r == '-' || r == ' '
+	})
+	if len(fields) == 0 {
+		return 0
+	}
+
+	year, err := strconv.Atoi(fields[0])
+	if err != nil || year < 2000 {
+		return 0
+	}
+	return year
 }
 
 // getStockingData parses a sheet to populate the provided Calendar dates with stocking data for specified waters.
@@ -365,34 +382,31 @@ func (s *sheet) getStockingData(stockingCalendar Calendar, waterNames []string) 
 
 // getDataFromRow parses a row and adds stocking data to the provided Calendar dates
 func (s *sheet) getDataFromRow(row []any, stockingCalendar Calendar) (Calendar, error) {
-	// if s.skipDataCol is set, then we will need to skip a col eventually and need to account for this
-	// when appending empty data
-	skippedRows := 0
-	if s.skipDataCol >= 0 {
-		skippedRows = 1
-	}
-	// empty trailing cols are trimmed, so we append until we have the correct number of cols
-	for len(row)-skippedRows < len(stockingCalendar.Data) {
-		row = append(row, "")
-	}
-	if len(stockingCalendar.Data) != len(row)-skippedRows {
-		return Calendar{}, fmt.Errorf("dates and stock rows don't match: %d != %d\n", len(stockingCalendar.Data), len(row))
-	}
-
-	result := Calendar{}
-	skippedRows = 0
-	for i, stock := range row {
-		if i == s.skipDataCol {
-			skippedRows = 1
-			continue
+	columns := s.dateColumns
+	if len(columns) != len(stockingCalendar.Data) {
+		// Fallback for callers that did not initialize the calendar through the sheet
+		columns = make([]int, len(stockingCalendar.Data))
+		for i := range columns {
+			columns[i] = i
 		}
+	}
 
-		dateItem := stockingCalendar.Data[i-skippedRows]
-		dateItem.Stock = ParseFish(cellAsString(stock))
-
+	result := Calendar{Data: make([]Week, 0, len(stockingCalendar.Data))}
+	for i, dateItem := range stockingCalendar.Data {
+		col := columns[i]
+		dateItem.Stock = NoneFish
+		if col < len(row) {
+			dateItem.Stock = ParseFish(cellAsString(row[col]))
+		}
 		result.Data = append(result.Data, dateItem)
 	}
 	return result, nil
+}
+
+type parsedDateCell struct {
+	col   int
+	week  Week
+	wraps bool // the range spans into the next month
 }
 
 // initializeCalendar parses the date rows of the Sheet to initialize the Calendar dates
@@ -409,51 +423,149 @@ func (s *sheet) initializeCalendar() (Calendar, error) {
 	monthCells := resp.Values[0]
 	dayCells := resp.Values[1]
 
+	calendar, columns, err := parseCalendarDates(monthCells, dayCells, s.chooseCurrentYear)
+	if err != nil {
+		return Calendar{}, err
+	}
+	s.dateColumns = columns
+
+	return calendar, nil
+}
+
+func parseCalendarDates(monthCells, dayCells []any, chooseYear func([]time.Time) int) (Calendar, []int, error) {
 	months := []time.Time{}
-	for _, month := range nonEmptyCells(monthCells) {
-		m := parseMonth(month)
+	monthColumns := []int{}
+	for i, month := range monthCells {
+		m := parseMonth(cellAsString(month))
 		if m != nil {
 			months = append(months, *m)
+			monthColumns = append(monthColumns, i)
 		}
 	}
+	if len(months) == 0 {
+		return Calendar{}, nil, fmt.Errorf("no months found in calendar")
+	}
 
-	result := Calendar{}
-	year := chooseCurrentYear(months)
-	monthIndex := 0
-	prevDay := -1
-	for _, date := range nonEmptyCells(dayCells) {
-		// split cell for CFP schedule which is formatted like 7-11
-		day, err := strconv.Atoi(strings.Split(date, "-")[0])
+	years := make([]int, len(months))
+	year := chooseYear(months)
+	for i, m := range months {
+		if m.Year() != 0 {
+			year = m.Year()
+		} else if i > 0 && m.Month() < months[i-1].Month() {
+			year++
+		}
+		years[i] = year
+	}
+
+	entries := []parsedDateCell{}
+	for col, dateCell := range dayCells {
+		date := cellAsString(dateCell)
+		if date == "" {
+			continue
+		}
+
+		day, endDay, err := parseDayRange(date)
 		if err != nil {
 			continue
 		}
 
-		// When the current day is less than the previous, we are in a new month
-		if day < prevDay {
-			monthIndex++
-
-			// check for year rollover if it's January
-			if isNewYear(months, monthIndex) {
-				year++
+		monthIndex := -1
+		for i, monthCol := range monthColumns {
+			if monthCol <= col {
+				monthIndex = i
+			} else {
+				break
 			}
 		}
-		prevDay = day
-		if monthIndex >= len(months) {
-			return Calendar{}, fmt.Errorf("index out of range: %d", monthIndex)
+		if monthIndex < 0 {
+			continue
 		}
 
-		useYear := months[monthIndex].Year()
-		if useYear == 0 {
-			useYear = year
-		}
-		result.Data = append(result.Data, Week{
-			Year:  useYear,
-			Month: months[monthIndex].Month(),
-			Day:   day,
+		entries = append(entries, parsedDateCell{
+			col: col,
+			week: Week{
+				Year:  years[monthIndex],
+				Month: months[monthIndex].Month(),
+				Day:   day,
+			},
+			wraps: endDay != 0 && day > endDay,
 		})
 	}
 
-	return result, nil
+	// A month header normally marks the first week of that month, but if the
+	// first week starts in the previous month (e.g. "30-4" under December),
+	// move it back to the previous month when it is out of order.
+	for i := range entries {
+		if !entries[i].wraps {
+			continue
+		}
+
+		current := entries[i].week.Time()
+		outOfOrder := false
+		if i > 0 && !current.After(entries[i-1].week.Time()) {
+			outOfOrder = true
+		}
+		if i+1 < len(entries) && !current.Before(entries[i+1].week.Time()) {
+			outOfOrder = true
+		}
+		if !outOfOrder {
+			continue
+		}
+
+		previousMonth := time.Date(entries[i].week.Year, entries[i].week.Month-1, entries[i].week.Day, 0, 0, 0, 0, azTime)
+		candidate := previousMonth
+		if i > 0 && !candidate.After(entries[i-1].week.Time()) {
+			continue
+		}
+		if i+1 < len(entries) && !candidate.Before(entries[i+1].week.Time()) {
+			continue
+		}
+
+		entries[i].week.Year = previousMonth.Year()
+		entries[i].week.Month = previousMonth.Month()
+		entries[i].week.Day = previousMonth.Day()
+	}
+
+	result := Calendar{Data: make([]Week, 0, len(entries))}
+	columns := make([]int, 0, len(entries))
+	for _, entry := range entries {
+		result.Data = append(result.Data, entry.week)
+		columns = append(columns, entry.col)
+	}
+
+	return result, columns, nil
+}
+
+func parseDayRange(date string) (int, int, error) {
+	parts := strings.FieldsFunc(date, func(r rune) bool {
+		return r == '-' || r == '/'
+	})
+	if len(parts) == 0 {
+		return 0, 0, fmt.Errorf("invalid date %q", date)
+	}
+
+	day, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return 0, 0, err
+	}
+
+	endDay := 0
+	if len(parts) > 1 {
+		if parsedEnd, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
+			endDay = parsedEnd
+		}
+	}
+	return day, endDay, nil
+}
+
+func (s *sheet) chooseCurrentYear(months []time.Time) int {
+	if len(months) > 0 && months[0].Year() != 0 {
+		return months[0].Year()
+	}
+	if s.scheduleYear != 0 {
+		return s.scheduleYear
+	}
+	return chooseCurrentYear(months)
 }
 
 // chooseCurrentYear helps decide what year it is. If a parsed year exists in a month use that. Othwise, determine
@@ -463,18 +575,24 @@ func chooseCurrentYear(months []time.Time) int {
 		return months[0].Year()
 	}
 
-	if len(months) < 2 {
+	if len(months) == 0 {
 		return getNow().Year()
 	}
 
+	now := getNow()
 	month1, month2 := months[0].Month(), months[len(months)-1].Month()
 
-	// if first month is > last, then it might be starting with previous year
+	// if first month is > last, then the schedule spans into the next year
 	if month1 > month2 {
-		return getNow().Year() - 1
+		if now.Month() >= month1 {
+			return now.Year()
+		}
+		if now.Month() <= month2 {
+			return now.Year() - 1
+		}
 	}
 
-	return getNow().Year()
+	return now.Year()
 }
 
 // NewService is a shortcut for creating a sheets.Service using an API key and a custom HTTP RoundTripper.
@@ -512,28 +630,6 @@ func Get(srv *sheets.Service, program Program, waters []string) (StockingData, e
 		return nil, err
 	}
 	return stockData, nil
-}
-
-func isNewYear(months []time.Time, i int) bool {
-	if i >= len(months) {
-		return false
-	}
-	return months[i].Month() == time.January && i > 0 && months[i-1].Month() == time.December
-}
-
-func nonEmptyCells(cells []any) iter.Seq2[int, string] {
-	return func(yield func(int, string) bool) {
-		for i, cell := range cells {
-			cellStr := cellAsString(cell)
-			if cellStr == "" {
-				continue
-			}
-			shouldContinue := yield(i, cellStr)
-			if !shouldContinue {
-				return
-			}
-		}
-	}
 }
 
 func cellAsString(cell any) string {

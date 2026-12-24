@@ -280,3 +280,129 @@ func createTestService(t *testing.T, cassetteName string) (*sheets.Service, *rec
 
 	return srv, r
 }
+
+func TestParseCalendarDates(t *testing.T) {
+	getNow = func() time.Time {
+		return time.Date(2026, time.December, 23, 23, 39, 41, 0, time.UTC)
+	}
+	defer func() { getNow = time.Now }()
+
+	chooseYear := func(months []time.Time) int {
+		return chooseCurrentYear(months)
+	}
+
+	t.Run("CFP with shifted month columns and date ranges", func(t *testing.T) {
+		monthCells := []any{
+			"December", "", "", "", "",
+			"January", "", "", "",
+			"Feburary", "", "", "",
+			"March",
+		}
+		dayCells := []any{
+			"30-4", "7-11", "14-18", "21-25", "28-1",
+			"4-8", "11/15", "18-22", "25-29",
+			"1-5", "8-12", "15-19", "22-26",
+			"1-5", "8-12", "15-19", "22-26", "29-2",
+		}
+
+		calendar, columns, err := parseCalendarDates(monthCells, dayCells, chooseYear)
+		assert.NoError(t, err)
+		assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}, columns)
+		assert.Equal(t, []Week{
+			{Year: 2026, Month: time.November, Day: 30},
+			{Year: 2026, Month: time.December, Day: 7},
+			{Year: 2026, Month: time.December, Day: 14},
+			{Year: 2026, Month: time.December, Day: 21},
+			{Year: 2026, Month: time.December, Day: 28},
+			{Year: 2027, Month: time.January, Day: 4},
+			{Year: 2027, Month: time.January, Day: 11},
+			{Year: 2027, Month: time.January, Day: 18},
+			{Year: 2027, Month: time.January, Day: 25},
+			{Year: 2027, Month: time.February, Day: 1},
+			{Year: 2027, Month: time.February, Day: 8},
+			{Year: 2027, Month: time.February, Day: 15},
+			{Year: 2027, Month: time.February, Day: 22},
+			{Year: 2027, Month: time.March, Day: 1},
+			{Year: 2027, Month: time.March, Day: 8},
+			{Year: 2027, Month: time.March, Day: 15},
+			{Year: 2027, Month: time.March, Day: 22},
+			{Year: 2027, Month: time.March, Day: 29},
+		}, calendar.Data)
+	})
+
+	t.Run("Winter with blank separator columns", func(t *testing.T) {
+		monthCells := []any{
+			"OCTOBER", "", "", "", "", "",
+			"NOVEMBER", "", "", "", "",
+			"DECEMBER", "", "", "",
+			"JANUARY", "", "", "",
+			"FEBRUARY", "", "", "",
+			"MARCH",
+		}
+		dayCells := []any{
+			"5", "12", "19", "26", "", "",
+			"2", "9", "16", "23", "30",
+			"7", "14", "21", "28",
+			"4", "11", "18", "25",
+			"1", "8", "15", "22",
+			"1", "8", "15", "22", "29",
+		}
+
+		calendar, columns, err := parseCalendarDates(monthCells, dayCells, chooseYear)
+		assert.NoError(t, err)
+		assert.Equal(t, []int{0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27}, columns)
+		assert.Equal(t, []Week{
+			{Year: 2026, Month: time.October, Day: 5},
+			{Year: 2026, Month: time.October, Day: 12},
+			{Year: 2026, Month: time.October, Day: 19},
+			{Year: 2026, Month: time.October, Day: 26},
+			{Year: 2026, Month: time.November, Day: 2},
+			{Year: 2026, Month: time.November, Day: 9},
+			{Year: 2026, Month: time.November, Day: 16},
+			{Year: 2026, Month: time.November, Day: 23},
+			{Year: 2026, Month: time.November, Day: 30},
+			{Year: 2026, Month: time.December, Day: 7},
+			{Year: 2026, Month: time.December, Day: 14},
+			{Year: 2026, Month: time.December, Day: 21},
+			{Year: 2026, Month: time.December, Day: 28},
+			{Year: 2027, Month: time.January, Day: 4},
+			{Year: 2027, Month: time.January, Day: 11},
+			{Year: 2027, Month: time.January, Day: 18},
+			{Year: 2027, Month: time.January, Day: 25},
+			{Year: 2027, Month: time.February, Day: 1},
+			{Year: 2027, Month: time.February, Day: 8},
+			{Year: 2027, Month: time.February, Day: 15},
+			{Year: 2027, Month: time.February, Day: 22},
+			{Year: 2027, Month: time.March, Day: 1},
+			{Year: 2027, Month: time.March, Day: 8},
+			{Year: 2027, Month: time.March, Day: 15},
+			{Year: 2027, Month: time.March, Day: 22},
+			{Year: 2027, Month: time.March, Day: 29},
+		}, calendar.Data)
+	})
+}
+
+func TestGetDataFromRowWithColumns(t *testing.T) {
+	s := &sheet{dateColumns: []int{0, 1, 2, 3, 6, 7, 8, 9}}
+	calendar := Calendar{Data: []Week{
+		{Year: 2026, Month: time.October, Day: 5},
+		{Year: 2026, Month: time.October, Day: 12},
+		{Year: 2026, Month: time.October, Day: 19},
+		{Year: 2026, Month: time.October, Day: 26},
+		{Year: 2026, Month: time.November, Day: 2},
+		{Year: 2026, Month: time.November, Day: 9},
+		{Year: 2026, Month: time.November, Day: 16},
+		{Year: 2026, Month: time.November, Day: 23},
+	}}
+
+	// trailing empty cells are omitted and blank separator columns are not
+	// present in the calendar, so mapping must use the original column indexes
+	row := []any{"", "", "", "", "", "", "", "", "", "X"}
+
+	data, err := s.getDataFromRow(row, calendar)
+	assert.NoError(t, err)
+	assert.Equal(t, Trout, data.Data[7].Stock)
+	for _, week := range data.Data[:7] {
+		assert.Equal(t, NoneFish, week.Stock)
+	}
+}
